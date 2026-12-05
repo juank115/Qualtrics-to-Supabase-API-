@@ -19,11 +19,19 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 // ---------- auth ----------
+function timingSafeEqual(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
 function authenticate(req: Request): void {
   const authHeader = req.headers.get("Authorization") ?? "";
   const token = authHeader.replace(/^Bearer\s+/i, "");
   const expected = Deno.env.get("UPLOAD_SECRET_TOKEN");
-  if (!expected || token !== expected) {
+  if (!expected || expected.length < 16 || !timingSafeEqual(token, expected)) {
     throw new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
       headers: { "Content-Type": "application/json" },
@@ -166,6 +174,20 @@ Deno.serve(async (req: Request) => {
 
     // Mode B: Per-table upload (from Python script)
     if (body.table_name && Array.isArray(body.records)) {
+      // This runs with the service-role key: only accept names the sync itself
+      // produces (sanitized), optionally restricted to ALLOWED_TABLE_PREFIX, so a
+      // leaked token cannot write into arbitrary tables (auth.*, profiles, ...).
+      const prefix = Deno.env.get("ALLOWED_TABLE_PREFIX") ?? "";
+      if (
+        typeof body.table_name !== "string" ||
+        body.table_name !== sanitizeName(body.table_name) ||
+        !body.table_name.startsWith(prefix)
+      ) {
+        return new Response(JSON.stringify({ error: "Invalid table_name" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       await upsertRecords(supabase, body.table_name, body.records);
       return new Response(
         JSON.stringify({ ok: true, mode: "per_table", table: body.table_name }),
